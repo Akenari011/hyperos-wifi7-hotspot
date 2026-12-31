@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HyperOS Wi-Fi 7 热点增强</string>
+    <string name="module_description">在 HyperOS「设置便携式热点」内原生融合 Wi-Fi 7 (802.11be) 开关、5 GHz 信道选择与 80/160 MHz 频宽设置（Modern API 102，零挂载、无桌面图标）</string>
+</resources>
