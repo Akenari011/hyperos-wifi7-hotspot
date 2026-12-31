@@ -10,7 +10,7 @@ LIBXPOSED_JAR="$ROOT/libs/libxposed-api-102.jar"
 BUILD="$ROOT/build"
 OUT="$ROOT/dist"
 KEYSTORE="$ROOT/.keystore/release.jks"
-APK_NAME="HyperOS-WiFi7-Hotspot-v1.0.0.apk"
+APK_NAME="HyperOS-WiFi7-Hotspot-v1.0.1.apk"
 
 if [ ! -f "$LIBXPOSED_JAR" ]; then
   echo "[0/6] Downloading official io.github.libxposed:api:102.0.0..."

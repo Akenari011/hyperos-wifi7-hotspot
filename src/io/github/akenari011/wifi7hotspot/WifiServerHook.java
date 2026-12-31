@@ -10,19 +10,18 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
-import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
 
 /**
  * Modern libxposed API 101/102 system_server & APEX service-wifi.jar hooks:
  * 1. Live toggle of com.android.wifi.resources:bool/config_wifiSoftapIeee80211beSupported
- *    inside WifiResourceCache (zero global Resources.getBoolean overhead).
- * 2. Allow 802.11be SoftAP in ApConfigUtil (including WPA2/WPA3 per peach_v2 INI support).
- * 3. Apply enable80211BE, 5 GHz channel locking, and 80/160 MHz channel bandwidth directly
- *    in HostapdHalAidlImp before submitting IfaceParams to hostapd AIDL.
+ *    inside WifiResourceCache.
+ * 2. Watches ONLY SystemServiceManager.startServiceFromJar (called <10 times during boot;
+ *    NEVER hooks ClassLoader.loadClass) to attach cleanly to APEX service-wifi.jar.
+ * 3. Allows 802.11be in ApConfigUtil and applies enable80211BE, 5 GHz channel locking,
+ *    and 80/160 MHz channel bandwidth in HostapdHalAidlImp.
  */
 public final class WifiServerHook {
     private static final String WIFI_RES_PKG = "com.android.wifi.resources";
@@ -53,14 +52,13 @@ public final class WifiServerHook {
 
     private static final AtomicBoolean sResCacheHooked = new AtomicBoolean(false);
     private static final AtomicBoolean sWifiServiceHooked = new AtomicBoolean(false);
-    private static final AtomicReference<HookHandle> sLoadClassHandle = new AtomicReference<>();
 
     private WifiServerHook() {}
 
     public static void init(XposedModule module, ClassLoader systemClassLoader) {
         tryHookWifiResourceCache(module, systemClassLoader);
         if (!tryHookWifiService(module, systemClassLoader)) {
-            watchApexServiceLoading(module, systemClassLoader);
+            watchStartServiceFromJar(module, systemClassLoader);
         }
     }
 
@@ -151,56 +149,39 @@ public final class WifiServerHook {
     }
 
     /**
-     * In Android 12-17, service-wifi.jar is loaded lazily from the Wi-Fi APEX by
-     * SystemServiceManager.startServiceFromJar into a dedicated ClassLoader.
+     * In Android 12-17, service-wifi.jar is loaded once during boot via
+     * SystemServiceManager.startServiceFromJar(className, jarPath).
+     * Hooking only this boot-time method guarantees zero recursion and zero runtime overhead.
      */
-    private static void watchApexServiceLoading(XposedModule module, ClassLoader systemClassLoader) {
+    private static void watchStartServiceFromJar(XposedModule module, ClassLoader systemClassLoader) {
         Class<?> ssm = loadClassOrNull(systemClassLoader, "com.android.server.SystemServiceManager");
-        if (ssm != null) {
-            for (Method m : ssm.getDeclaredMethods()) {
-                if (!"startServiceFromJar".equals(m.getName())) continue;
-                try {
-                    module.hook(m)
-                            .setExceptionMode(ExceptionMode.PROTECTIVE)
-                            .intercept(chain -> {
-                                Object service = chain.proceed();
-                                if (!sWifiServiceHooked.get() && service != null
-                                        && chain.getArgs().size() >= 2
-                                        && String.valueOf(chain.getArg(1)).contains("service-wifi")) {
-                                    ClassLoader cl = service.getClass().getClassLoader();
-                                    tryHookWifiResourceCache(module, cl);
-                                    tryHookWifiService(module, cl);
-                                }
-                                return service;
-                            });
-                } catch (Throwable t) {
-                    module.log(Log.WARN, Config.TAG, "Hook startServiceFromJar failed", t);
-                }
-            }
+        if (ssm == null) {
+            module.log(Log.ERROR, Config.TAG, "SystemServiceManager not found");
+            return;
         }
-
-        // Self-unhooking fallback watcher on ClassLoader.loadClass(String, boolean)
-        try {
-            Method loadClass = ClassLoader.class.getDeclaredMethod("loadClass",
-                    String.class, boolean.class);
-            HookHandle handle = module.hook(loadClass)
-                    .setExceptionMode(ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object res = chain.proceed();
-                        if (!sWifiServiceHooked.get() && res instanceof Class<?>) {
-                            String name = (String) chain.getArg(0);
-                            if (CLS_HOSTAPD_HAL.equals(name) || CLS_AP_CONFIG_UTIL.equals(name)) {
-                                ClassLoader cl = ((Class<?>) res).getClassLoader();
+        int hooked = 0;
+        for (Method m : ssm.getDeclaredMethods()) {
+            if (!"startServiceFromJar".equals(m.getName())) continue;
+            try {
+                module.hook(m)
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object service = chain.proceed();
+                            if (!sWifiServiceHooked.get() && service != null
+                                    && chain.getArgs().size() >= 2
+                                    && String.valueOf(chain.getArg(1)).contains("service-wifi")) {
+                                ClassLoader cl = service.getClass().getClassLoader();
                                 tryHookWifiResourceCache(module, cl);
                                 tryHookWifiService(module, cl);
                             }
-                        }
-                        return res;
-                    });
-            sLoadClassHandle.set(handle);
-        } catch (Throwable t) {
-            module.log(Log.WARN, Config.TAG, "Hook ClassLoader.loadClass fallback failed", t);
+                            return service;
+                        });
+                hooked++;
+            } catch (Throwable t) {
+                module.log(Log.WARN, Config.TAG, "Hook startServiceFromJar failed", t);
+            }
         }
+        module.log(Log.INFO, Config.TAG, "Watching SystemServiceManager.startServiceFromJar (" + hooked + ")");
     }
 
     private static boolean tryHookWifiService(XposedModule module, ClassLoader cl) {
@@ -208,15 +189,6 @@ public final class WifiServerHook {
         Class<?> halCls = loadClassOrNull(cl, CLS_HOSTAPD_HAL);
         if (halCls == null) return false;
         if (!sWifiServiceHooked.compareAndSet(false, true)) return true;
-
-        // Immediately unhook ClassLoader.loadClass watcher to keep zero runtime overhead
-        HookHandle h = sLoadClassHandle.getAndSet(null);
-        if (h != null) {
-            try {
-                h.unhook();
-            } catch (Throwable ignored) {
-            }
-        }
 
         hookApConfigUtil(module, cl);
         hookHostapdHal(module, cl, halCls);
@@ -277,7 +249,6 @@ public final class WifiServerHook {
             Class<?> ret = m.getReturnType();
             Class<?>[] params = m.getParameterTypes();
 
-            // Unique method in HostapdHalAidlImp: (SoftApConfiguration) -> HwModeParams
             if (CLS_HW_MODE_PARAMS.equals(ret.getName())
                     && params.length == 1
                     && "android.net.wifi.SoftApConfiguration".equals(params[0].getName())) {
@@ -298,7 +269,6 @@ public final class WifiServerHook {
                 }
             }
 
-            // Unique method in HostapdHalAidlImp: (SoftApConfiguration) -> ChannelParams[]
             if (ret.isArray()
                     && ret.getComponentType() != null
                     && CLS_CHANNEL_PARAMS.equals(ret.getComponentType().getName())
@@ -321,8 +291,6 @@ public final class WifiServerHook {
                 }
             }
 
-            // Redundant safety net on (..., SoftApConfiguration, ...) -> IfaceParams in case
-            // ART inlined the private HwModeParams / ChannelParams helper methods.
             if (CLS_IFACE_PARAMS.equals(ret.getName())) {
                 int cfgIdx = -1;
                 for (int i = 0; i < params.length; i++) {
@@ -334,7 +302,6 @@ public final class WifiServerHook {
                 if (cfgIdx >= 0) {
                     final int softApArgIdx = cfgIdx;
                     try {
-                        module.deoptimize(m);
                         module.hook(m)
                                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                                 .intercept(chain -> {
@@ -361,7 +328,6 @@ public final class WifiServerHook {
 
             if ("addAccessPoint".equals(m.getName()) && params.length >= 2) {
                 try {
-                    module.deoptimize(m);
                     module.hook(m)
                             .setExceptionMode(ExceptionMode.PROTECTIVE)
                             .intercept(chain -> {
@@ -428,8 +394,6 @@ public final class WifiServerHook {
                 startMhz = freq;
                 endMhz = freq;
             } else {
-                // Auto channel + 160 MHz: restrict ACS to ch 36-64 (5180-5320 MHz),
-                // the only contiguous 160 MHz 5 GHz block permitted in CN regdomain.
                 startMhz = 5180;
                 endMhz = 5320;
             }

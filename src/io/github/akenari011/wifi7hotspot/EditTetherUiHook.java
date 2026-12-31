@@ -16,16 +16,15 @@ import android.widget.Toast;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
-import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
 
 /**
  * Modern libxposed API 101/102 UI hook for HyperOS com.android.settings.wifi.EditTetherFragment.
  * Clones the native channel_fields HyperCellLayout + miuix.appcompat.widget.Spinner rows directly
- * into wifi_ap_advanced_card right below "选择 AP 频段", matching HyperOS 4 visual design pixel-for-pixel.
+ * into wifi_ap_advanced_card right below "选择 AP 频段", preserving HyperCellLayout internal IDs
+ * so MIUIX Spinner displays identically to stock rows.
  */
 public final class EditTetherUiHook {
     private static final String CLS_EDIT_TETHER = "com.android.settings.wifi.EditTetherFragment";
@@ -35,9 +34,6 @@ public final class EditTetherUiHook {
 
     private static final ThreadLocal<Boolean> sCapturingInflate = new ThreadLocal<>();
     private static volatile int sEditLayoutResId = 0;
-
-    private static final AtomicReference<HookHandle> sInflate3Handle = new AtomicReference<>();
-    private static final AtomicReference<HookHandle> sInflate2Handle = new AtomicReference<>();
 
     private static final WeakHashMap<Object, UiHolder> sHolders = new WeakHashMap<>();
 
@@ -74,14 +70,20 @@ public final class EditTetherUiHook {
         try {
             Method inflate3 = LayoutInflater.class.getDeclaredMethod(
                     "inflate", int.class, ViewGroup.class, boolean.class);
-            sInflate3Handle.set(module.hook(inflate3)
+            module.hook(inflate3)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        if (Boolean.TRUE.equals(sCapturingInflate.get()) && sEditLayoutResId == 0) {
-                            captureLayoutId(module, (Integer) chain.getArg(0));
+                        if (sEditLayoutResId == 0 && Boolean.TRUE.equals(sCapturingInflate.get())) {
+                            int resId = (Integer) chain.getArg(0);
+                            if (resId != 0) {
+                                sEditLayoutResId = resId;
+                                module.log(Log.INFO, Config.TAG,
+                                        "Captured EditTether layout resId=0x"
+                                                + Integer.toHexString(resId));
+                            }
                         }
                         return chain.proceed();
-                    }));
+                    });
         } catch (Throwable t) {
             module.log(Log.WARN, Config.TAG, "Hook LayoutInflater.inflate(3) failed", t);
         }
@@ -89,31 +91,21 @@ public final class EditTetherUiHook {
         try {
             Method inflate2 = LayoutInflater.class.getDeclaredMethod(
                     "inflate", int.class, ViewGroup.class);
-            sInflate2Handle.set(module.hook(inflate2)
+            module.hook(inflate2)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        if (Boolean.TRUE.equals(sCapturingInflate.get()) && sEditLayoutResId == 0) {
-                            captureLayoutId(module, (Integer) chain.getArg(0));
+                        if (sEditLayoutResId == 0 && Boolean.TRUE.equals(sCapturingInflate.get())) {
+                            int resId = (Integer) chain.getArg(0);
+                            if (resId != 0) {
+                                sEditLayoutResId = resId;
+                                module.log(Log.INFO, Config.TAG,
+                                        "Captured EditTether layout resId=0x"
+                                                + Integer.toHexString(resId));
+                            }
                         }
                         return chain.proceed();
-                    }));
+                    });
         } catch (Throwable ignored) {
-        }
-    }
-
-    private static void captureLayoutId(XposedModule module, int resId) {
-        if (resId == 0 || sEditLayoutResId != 0) return;
-        sEditLayoutResId = resId;
-        module.log(Log.INFO, Config.TAG, "Captured EditTether layout resId=0x"
-                + Integer.toHexString(resId));
-        // Unhook LayoutInflater immediately once layout ID is captured (zero ongoing overhead)
-        HookHandle h3 = sInflate3Handle.getAndSet(null);
-        if (h3 != null) {
-            try { h3.unhook(); } catch (Throwable ignored) {}
-        }
-        HookHandle h2 = sInflate2Handle.getAndSet(null);
-        if (h2 != null) {
-            try { h2.unhook(); } catch (Throwable ignored) {}
         }
     }
 
@@ -308,7 +300,7 @@ public final class EditTetherUiHook {
         }
 
         AdapterView<?> origBandSpinner = (AdapterView<?>) origSpinnerView;
-        SpinnerStyle style = extractSpinnerStyle(ctx, origBandSpinner);
+        SpinnerStyle style = extractSpinnerStyle(module, ctx, origBandSpinner);
 
         int insertBase = cardContainer.indexOfChild(origChannelRow) + 1;
         if (insertBase <= 0) insertBase = cardContainer.getChildCount();
@@ -317,12 +309,12 @@ public final class EditTetherUiHook {
         int curCh5g = Config.get5gChannel(ctx);
         int curBw5g = Config.get5gBandwidth(ctx);
 
-        ClonedRow rWifi7 = cloneNativeRow(frag, ctx, cardContainer, layoutId, channelFieldsId,
+        ClonedRow rWifi7 = cloneNativeRow(module, frag, ctx, cardContainer, layoutId, channelFieldsId,
                 TAG_WIFI7_ROW, "Wi-Fi 7 热点", Config.WIFI7_LABELS, curWifi7 ? 1 : 0, style);
-        ClonedRow rCh5g = cloneNativeRow(frag, ctx, cardContainer, layoutId, channelFieldsId,
+        ClonedRow rCh5g = cloneNativeRow(module, frag, ctx, cardContainer, layoutId, channelFieldsId,
                 TAG_CH5G_ROW, "5 GHz 信道", Config.CHANNEL_5G_LABELS,
                 Config.indexOfChannel(curCh5g), style);
-        ClonedRow rBw5g = cloneNativeRow(frag, ctx, cardContainer, layoutId, channelFieldsId,
+        ClonedRow rBw5g = cloneNativeRow(module, frag, ctx, cardContainer, layoutId, channelFieldsId,
                 TAG_BW5G_ROW, "5 GHz 频宽", Config.BANDWIDTH_5G_LABELS,
                 Config.indexOfBandwidth(curBw5g), style);
 
@@ -369,15 +361,28 @@ public final class EditTetherUiHook {
         int itemLayoutRes;
         int dropDownLayoutRes;
         int fieldId;
+        String origAdapterCls;
     }
 
-    private static SpinnerStyle extractSpinnerStyle(Context ctx, AdapterView<?> origSpinner) {
+    private static SpinnerStyle extractSpinnerStyle(
+            XposedModule module, Context ctx, AdapterView<?> origSpinner) {
         SpinnerStyle style = new SpinnerStyle();
         Adapter adapter = origSpinner.getAdapter();
-        if (adapter instanceof ArrayAdapter<?>) {
+        style.origAdapterCls = adapter != null ? adapter.getClass().getName() : "null";
+
+        if (adapter != null) {
             style.itemLayoutRes = readIntFieldDeep(adapter, "mResource", 0);
             style.dropDownLayoutRes = readIntFieldDeep(adapter, "mDropDownResource", 0);
             style.fieldId = readIntFieldDeep(adapter, "mFieldId", 0);
+            // Some MIUIX adapters wrap an inner ArrayAdapter in a field
+            if (style.itemLayoutRes == 0) {
+                Object inner = findAdapterField(adapter);
+                if (inner != null) {
+                    style.itemLayoutRes = readIntFieldDeep(inner, "mResource", 0);
+                    style.dropDownLayoutRes = readIntFieldDeep(inner, "mDropDownResource", 0);
+                    style.fieldId = readIntFieldDeep(inner, "mFieldId", 0);
+                }
+            }
         }
         Resources res = ctx.getResources();
         String pkg = ctx.getPackageName();
@@ -395,11 +400,34 @@ public final class EditTetherUiHook {
         if (style.dropDownLayoutRes == 0) {
             style.dropDownLayoutRes = android.R.layout.simple_spinner_dropdown_item;
         }
+        module.log(Log.INFO, Config.TAG, "Orig spinner adapter=" + style.origAdapterCls
+                + " itemRes=0x" + Integer.toHexString(style.itemLayoutRes)
+                + " dropRes=0x" + Integer.toHexString(style.dropDownLayoutRes)
+                + " fieldId=0x" + Integer.toHexString(style.fieldId));
         return style;
+    }
+
+    private static Object findAdapterField(Object wrapper) {
+        Class<?> c = wrapper.getClass();
+        while (c != null && c != Object.class) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Adapter.class.isAssignableFrom(f.getType())) {
+                    try {
+                        f.setAccessible(true);
+                        Object inner = f.get(wrapper);
+                        if (inner != null && inner != wrapper) return inner;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static ClonedRow cloneNativeRow(
+            XposedModule module,
             Object frag,
             Context ctx,
             ViewGroup cardContainer,
@@ -417,8 +445,13 @@ public final class EditTetherUiHook {
             ((ViewGroup) row.getParent()).removeView(row);
         }
 
+        // Only replace row's own ID and disable instance-state saving on cloned children.
+        // Do NOT rewrite internal child IDs inside HyperCellLayout, because HyperCellLayout
+        // templates bind child slot positions to their XML resource IDs!
+        row.setId(View.generateViewId());
         row.setTag(tag);
         row.setVisibility(View.VISIBLE);
+        row.setSaveFromParentEnabled(false);
 
         TextView titleTv = null;
         AdapterView<?> spinner = null;
@@ -426,6 +459,7 @@ public final class EditTetherUiHook {
             ViewGroup vg = (ViewGroup) row;
             for (int i = 0; i < vg.getChildCount(); i++) {
                 View child = vg.getChildAt(i);
+                child.setSaveEnabled(false);
                 if (child instanceof AdapterView<?>) {
                     spinner = (AdapterView<?>) child;
                 } else if (child instanceof TextView) {
@@ -439,31 +473,31 @@ public final class EditTetherUiHook {
         }
         if (spinner == null) return null;
 
-        reassignIdsRecursively(row);
-
         if (titleTv != null) {
             titleTv.setText(title);
-            try {
-                Method m = frag.getClass().getDeclaredMethod(
-                        "FontScaleLarge", spinner.getClass(), TextView.class);
-                m.setAccessible(true);
-                m.invoke(frag, spinner, titleTv);
-            } catch (Throwable ignored) {
-            }
         }
 
-        // MIUIX spinner item layouts wrap TextView(@android:id/text1) inside a LinearLayout.
-        // Always pass textViewResourceId (default android.R.id.text1) and pre-verify inflation.
-        int textViewId = (style.fieldId != 0) ? style.fieldId : android.R.id.text1;
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(ctx, style.itemLayoutRes, textViewId, entries);
-        adapter.setDropDownViewResource(style.dropDownLayoutRes);
+        // Build ArrayAdapter with verified MIUIX item layout & dropdown layout independently
+        int itemRes = style.itemLayoutRes;
+        int fieldId = (style.fieldId != 0) ? style.fieldId : android.R.id.text1;
+        ArrayAdapter<String> adapter;
         try {
-            adapter.getView(0, null, cardContainer);
-            adapter.getDropDownView(0, null, cardContainer);
-        } catch (Throwable fallback) {
+            ArrayAdapter<String> candidate = new ArrayAdapter<>(ctx, itemRes, fieldId, entries);
+            candidate.getView(0, null, spinner);
+            adapter = candidate;
+        } catch (Throwable t1) {
+            module.log(Log.WARN, Config.TAG, "MIUIX itemRes failed, using fallback: " + t1);
             adapter = new ArrayAdapter<>(ctx, android.R.layout.simple_spinner_item, entries);
+        }
+
+        try {
+            adapter.setDropDownViewResource(style.dropDownLayoutRes);
+            adapter.getDropDownView(0, null, spinner);
+        } catch (Throwable t2) {
             adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         }
+
+        spinner.setVisibility(View.VISIBLE);
         ((AdapterView) spinner).setAdapter(adapter);
 
         int safeIdx = (selectedIndex >= 0 && selectedIndex < entries.length) ? selectedIndex : 0;
@@ -493,18 +527,6 @@ public final class EditTetherUiHook {
             m.setAccessible(true);
             m.invoke(frag);
         } catch (Throwable ignored) {
-        }
-    }
-
-    private static void reassignIdsRecursively(View v) {
-        if (v.getId() != View.NO_ID) {
-            v.setId(View.generateViewId());
-        }
-        if (v instanceof ViewGroup && !(v instanceof AdapterView<?>)) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                reassignIdsRecursively(vg.getChildAt(i));
-            }
         }
     }
 
